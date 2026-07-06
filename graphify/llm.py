@@ -880,6 +880,19 @@ def _get_backend_api_key(backend: str) -> str:
     return ""
 
 
+def _azure_entra_mode_enabled() -> bool:
+    """Return True when Azure backend is explicitly configured for Entra auth."""
+    return _azure_auth_mode() == "entra"
+
+
+def _azure_auth_mode() -> str:
+    """Resolve Azure auth mode from AZURE_GRAPHIFY_AUTH_MODE.
+
+    Defaults to apikey mode when the env var is unset.
+    """
+    return os.environ.get("AZURE_GRAPHIFY_AUTH_MODE", "apikey").strip().lower()
+
+
 def _format_backend_env_keys(backend: str) -> str:
     """Return user-facing accepted API-key variable names."""
     keys = _backend_env_keys(backend)
@@ -1265,8 +1278,33 @@ def _azure_client(api_key: str, endpoint: str):
                 timeout_s = v
         except ValueError:
             pass
-    return AzureOpenAI(api_key=api_key, azure_endpoint=endpoint, api_version=api_version, timeout=timeout_s,
-                       max_retries=_resolve_max_retries())
+    auth_mode = _azure_auth_mode()
+    if auth_mode == "entra":
+        try:
+            from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+        except ImportError as exc:
+            raise ImportError(
+                "Azure OpenAI Entra auth mode requires azure-identity. "
+                "Install with: uv sync --extra azure-identity"
+            ) from exc
+        scope = os.environ.get(
+            "GRAPHIFY_AZURE_SCOPE", "https://cognitiveservices.azure.com/.default"
+        ).strip()
+        token_provider = get_bearer_token_provider(DefaultAzureCredential(), scope)
+        return AzureOpenAI(
+            azure_endpoint=endpoint,
+            api_version=api_version,
+            azure_ad_token_provider=token_provider,
+            timeout=timeout_s,
+            max_retries=_resolve_max_retries(),
+        )
+    return AzureOpenAI(
+        api_key=api_key,
+        azure_endpoint=endpoint,
+        api_version=api_version,
+        timeout=timeout_s,
+        max_retries=_resolve_max_retries(),
+    )
 
 
 def _call_azure(
@@ -1403,7 +1441,9 @@ def extract_files_direct(
             file=sys.stderr,
         )
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in ("bedrock", "claude-cli") and not (
+        backend == "azure" and _azure_entra_mode_enabled()
+    ):
         raise ValueError(
             f"No API key for backend '{backend}'. "
             f"Set {_format_backend_env_keys(backend)} or pass api_key=."
@@ -1925,7 +1965,9 @@ def _call_llm(
         ollama_url = os.environ.get("OLLAMA_BASE_URL", cfg.get("base_url", ""))
         _validate_ollama_base_url(ollama_url)
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in ("bedrock", "claude-cli") and not (
+        backend == "azure" and _azure_entra_mode_enabled()
+    ):
         raise ValueError(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
         )

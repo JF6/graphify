@@ -179,6 +179,7 @@ Install only what you need:
 | `anthropic` | Anthropic Claude API (`--backend claude`, uses `ANTHROPIC_API_KEY`) | `uv tool install "graphifyy[anthropic]"` |
 | `bedrock` | AWS Bedrock (uses IAM, no API key) | `uv tool install "graphifyy[bedrock]"` |
 | `azure` | Azure OpenAI Service (`--backend azure`, uses `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install "graphifyy[openai]"` |
+| `azure-identity` | Optional Microsoft Entra authentication dependency for Azure OpenAI (`AZURE_GRAPHIFY_AUTH_MODE=entra`) | `uv tool install "graphifyy[openai,azure-identity]"` |
 | `sql` | SQL schema extraction | `uv tool install "graphifyy[sql]"` |
 | `postgres` | Live PostgreSQL introspection (`--postgres DSN`) | `uv tool install "graphifyy[postgres]"` |
 | `dm` | BYOND DreamMaker `.dm`/`.dme` AST extraction (may need a C compiler + `python3-dev` if no wheel matches your platform) | `uv tool install "graphifyy[dm]"` |
@@ -422,6 +423,8 @@ These are only needed for **headless / CI extraction** (`graphify extract`). Whe
 | `AZURE_OPENAI_ENDPOINT` | Azure resource endpoint URL | `--backend azure` (required alongside API key) |
 | `AZURE_OPENAI_API_VERSION` | Azure API version override | optional — default `2024-12-01-preview` |
 | `AZURE_OPENAI_DEPLOYMENT` or `GRAPHIFY_AZURE_MODEL` | Azure deployment name | optional — default `gpt-4o` |
+| `AZURE_GRAPHIFY_AUTH_MODE` | Optional Azure auth mode | optional - default `apikey`; set `entra` for Microsoft Entra |
+| `GRAPHIFY_AZURE_SCOPE` | Optional Microsoft Entra token scope override | optional — default `https://cognitiveservices.azure.com/.default` |
 | `AWS_*` / `~/.aws/credentials` | AWS Bedrock — standard credential chain | `--backend bedrock` (no API key, uses IAM) |
 | `GRAPHIFY_MAX_WORKERS` | AST parallelism thread count | optional — also `--max-workers` flag |
 | `GRAPHIFY_MAX_OUTPUT_TOKENS` | Raise output cap for dense corpora | optional — e.g. `32768` for large files |
@@ -613,6 +616,8 @@ GRAPHIFY_OLLAMA_KEEP_ALIVE=0 graphify extract ./docs --backend ollama    # unloa
 graphify extract ./docs --backend bedrock      # AWS Bedrock via IAM - no API key, uses AWS credential chain
 graphify extract ./docs --backend claude-cli   # route through Claude Code CLI - no API key, uses your Claude subscription
 graphify extract ./docs --backend azure        # Azure OpenAI (set AZURE_OPENAI_API_KEY + AZURE_OPENAI_ENDPOINT)
+AZURE_GRAPHIFY_AUTH_MODE=entra graphify extract ./docs --backend azure   # optional Microsoft Entra mode (API-key mode is still the default)
+AZURE_GRAPHIFY_AUTH_MODE=entra GRAPHIFY_AZURE_SCOPE=https://cognitiveservices.azure.com/.default graphify extract ./docs --backend azure
 graphify extract ./docs --max-workers 16       # AST parallelism (also GRAPHIFY_MAX_WORKERS)
 graphify extract --postgres "postgresql://user:pass@host/db"   # introspect live PostgreSQL schema directly
 graphify extract ./my-workspace --cargo        # introspect Rust Cargo workspace dependencies directly
@@ -627,6 +632,29 @@ graphify extract ./docs --force                # overwrite graph.json even if ne
 graphify extract ./docs --dedup-llm            # LLM tiebreaker for ambiguous entity pairs (uses same API key)
 graphify extract ./docs --global --as myrepo   # extract and register into the cross-project global graph
 GRAPHIFY_MAX_OUTPUT_TOKENS=32768 graphify extract ./docs --backend claude  # raise output cap for dense corpora
+
+# Optional Microsoft Entra setup for Azure OpenAI (additive; API-key mode remains default)
+# Install: uv tool install "graphifyy[openai,azure-identity]"
+# In a project env: uv sync --extra openai --extra azure-identity
+
+For Azure OpenAI, API-key mode remains the default and requires no configuration changes. Microsoft Entra mode is optional and additive.
+
+To use Microsoft Entra mode for `--backend azure`:
+
+1. Install the optional dependency: `uv tool install "graphifyy[openai,azure-identity]"` (or `uv sync --extra openai --extra azure-identity` in a project environment).
+2. Authenticate with Azure CLI for local development: `az login`.
+3. Confirm the expected tenant/subscription context: `az account show` (or switch with `az account set --subscription <name-or-id>`).
+4. Set `AZURE_GRAPHIFY_AUTH_MODE=entra` and keep `AZURE_OPENAI_ENDPOINT` set to your Azure OpenAI resource endpoint.
+5. Keep `GRAPHIFY_AZURE_SCOPE` unset unless you need a custom scope. The default is `https://cognitiveservices.azure.com/.default`.
+
+> [!TIP]
+> `az login` is mainly for local developer machines. In Azure-hosted workloads that use managed identity, no interactive login is needed.
+
+RBAC prerequisites for Microsoft Entra mode:
+
+* For managed identity workloads, enable a system-assigned or user-assigned managed identity on the compute resource running Graphify.
+* Assign that identity an Azure OpenAI data-plane role on the target Azure OpenAI resource, such as `Cognitive Services OpenAI User`.
+* If your organization uses custom roles, ensure the assigned role grants inference permissions for Azure OpenAI chat/completions operations.
 
 graphify export callflow-html                       # graphify-out/<project>-callflow.html
 graphify export callflow-html --max-sections 8      # cap generated architecture sections

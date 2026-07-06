@@ -18,6 +18,9 @@ def _clear_backend_env(monkeypatch):
         "DEEPSEEK_API_KEY",
         "AZURE_OPENAI_API_KEY",
         "AZURE_OPENAI_ENDPOINT",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_MODEL",
+        "GRAPHIFY_BACKEND",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
@@ -715,6 +718,7 @@ def _install_fake_azure_openai(monkeypatch, fake_resp):
 
 
 def test_call_azure_uses_correct_client_params_and_max_completion_tokens(monkeypatch):
+    _clear_backend_env(monkeypatch)
     monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2024-08-01-preview")
     monkeypatch.delenv("GRAPHIFY_API_TIMEOUT", raising=False)
 
@@ -740,6 +744,165 @@ def test_call_azure_uses_correct_client_params_and_max_completion_tokens(monkeyp
     assert result["nodes"] == [{"id": "a"}]
 
 
+def test_azure_client_default_auth_mode_uses_api_key(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.delenv("AZURE_GRAPHIFY_AUTH_MODE", raising=False)
+    monkeypatch.delenv("GRAPHIFY_AZURE_SCOPE", raising=False)
+
+    fake_resp = _fake_openai_response(
+        '{"nodes":[{"id":"a"}],"edges":[],"hyperedges":[]}',
+        finish_reason="stop",
+    )
+    captured = _install_fake_azure_openai(monkeypatch, fake_resp)
+
+    llm._azure_client("test-key", "https://my-resource.openai.azure.com/")
+
+    assert captured["init_kwargs"].get("api_key") == "test-key"
+    assert "azure_ad_token_provider" not in captured["init_kwargs"]
+
+
+def test_azure_client_entra_mode_uses_token_provider_and_default_scope(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("AZURE_GRAPHIFY_AUTH_MODE", "entra")
+    monkeypatch.delenv("GRAPHIFY_AZURE_SCOPE", raising=False)
+
+    fake_resp = _fake_openai_response(
+        '{"nodes":[{"id":"a"}],"edges":[],"hyperedges":[]}',
+        finish_reason="stop",
+    )
+    captured = _install_fake_azure_openai(monkeypatch, fake_resp)
+
+    class _FakeCredential:
+        pass
+
+    import sys
+    import types
+
+    token_args: dict = {}
+
+    def _fake_token_provider(credential, scope):
+        token_args["credential"] = credential
+        token_args["scope"] = scope
+        return "token-provider"
+
+    fake_identity = types.ModuleType("azure.identity")
+    fake_identity.DefaultAzureCredential = _FakeCredential
+    fake_identity.get_bearer_token_provider = _fake_token_provider
+
+    monkeypatch.setitem(sys.modules, "azure", types.ModuleType("azure"))
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_identity)
+
+    llm._azure_client("test-key", "https://my-resource.openai.azure.com/")
+
+    assert "api_key" not in captured["init_kwargs"]
+    assert captured["init_kwargs"].get("azure_ad_token_provider") == "token-provider"
+    assert isinstance(token_args["credential"], _FakeCredential)
+    assert token_args["scope"] == "https://cognitiveservices.azure.com/.default"
+
+
+def test_azure_client_entra_mode_respects_scope_override(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("AZURE_GRAPHIFY_AUTH_MODE", "entra")
+    monkeypatch.setenv("GRAPHIFY_AZURE_SCOPE", "https://ai.azure.com/.default")
+
+    fake_resp = _fake_openai_response(
+        '{"nodes":[{"id":"a"}],"edges":[],"hyperedges":[]}',
+        finish_reason="stop",
+    )
+    _install_fake_azure_openai(monkeypatch, fake_resp)
+
+    class _FakeCredential:
+        pass
+
+    import sys
+    import types
+
+    token_args: dict = {}
+
+    def _fake_token_provider(credential, scope):
+        token_args["credential"] = credential
+        token_args["scope"] = scope
+        return "token-provider"
+
+    fake_identity = types.ModuleType("azure.identity")
+    fake_identity.DefaultAzureCredential = _FakeCredential
+    fake_identity.get_bearer_token_provider = _fake_token_provider
+
+    monkeypatch.setitem(sys.modules, "azure", types.ModuleType("azure"))
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_identity)
+
+    llm._azure_client("test-key", "https://my-resource.openai.azure.com/")
+
+    assert token_args["scope"] == "https://ai.azure.com/.default"
+
+
+def test_azure_client_entra_mode_missing_dependency_is_actionable(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("AZURE_GRAPHIFY_AUTH_MODE", "entra")
+
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _import_hook(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "azure.identity":
+            raise ImportError("No module named 'azure.identity'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    with patch("builtins.__import__", side_effect=_import_hook):
+        with pytest.raises(ImportError) as exc:
+            llm._azure_client("test-key", "https://my-resource.openai.azure.com/")
+
+    msg = str(exc.value)
+    assert "azure-identity" in msg
+    assert "uv sync --extra azure-identity" in msg
+
+
+def test_extract_files_direct_allows_azure_entra_mode_without_api_key(tmp_path, monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("AZURE_GRAPHIFY_AUTH_MODE", "entra")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com/")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
+
+    source = tmp_path / "note.md"
+    source.write_text("# Test\n\nAzure Entra no-key flow.\n")
+
+    fake_result = {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0}
+
+    with patch("graphify.llm._call_azure", return_value=fake_result) as call_azure:
+        out = llm.extract_files_direct([source], backend="azure", root=tmp_path)
+
+    assert out is fake_result
+    # In Entra mode the API key may be absent; endpoint/model path should still execute.
+    assert call_azure.call_args.args[0] == ""
+    assert call_azure.call_args.args[1] == "https://my-resource.openai.azure.com/"
+
+
+def test_call_llm_allows_azure_entra_mode_without_api_key(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("AZURE_GRAPHIFY_AUTH_MODE", "entra")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com/")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
+
+    class _FakeClient:
+        chat = None
+
+        def __init__(self):
+            self.chat = self
+            self.completions = self
+
+        def create(self, **_kwargs):
+            return _fake_openai_response('{"nodes":[],"edges":[],"hyperedges":[]}', finish_reason="stop")
+
+    with patch("graphify.llm._azure_client", return_value=_FakeClient()) as azure_client:
+        text = llm._call_llm("hello", backend="azure", max_tokens=20)
+
+    assert isinstance(text, str)
+    # Ensure _call_llm progressed through Azure path without requiring an API key.
+    assert azure_client.call_args.args[0] == ""
+    assert azure_client.call_args.args[1] == "https://my-resource.openai.azure.com/"
+
+
 def test_detect_backend_returns_azure_when_both_vars_set(monkeypatch):
     _clear_backend_env(monkeypatch)
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "azure-key")
@@ -755,6 +918,14 @@ def test_detect_backend_azure_requires_endpoint_not_just_key(monkeypatch):
     # AZURE_OPENAI_ENDPOINT already cleared by _clear_backend_env
 
     assert llm.detect_backend() != "azure"
+
+
+def test_azure_auth_mode_reads_azure_graphify_auth_mode(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("AZURE_GRAPHIFY_AUTH_MODE", "entra")
+
+    assert llm._azure_auth_mode() == "entra"
+    assert llm._azure_entra_mode_enabled() is True
 
 
 def test_estimate_cost_azure_no_keyerror():

@@ -4593,6 +4593,7 @@ def main() -> None:
             extract_corpus_parallel as _extract_corpus_parallel,
             _format_backend_env_keys,
             _get_backend_api_key,
+            _azure_auth_mode,
         )
         needs_llm = bool(semantic_files) or dedup_llm
         if backend is None and needs_llm:
@@ -4663,6 +4664,8 @@ def main() -> None:
                             file=sys.stderr,
                         )
                         sys.exit(1)
+                elif backend == "azure":
+                    allow_no_key = _azure_auth_mode() == "entra"
                 if not allow_no_key:
                     print(
                         f"error: backend '{backend}' requires {_format_backend_env_keys(backend)} to be set.",
